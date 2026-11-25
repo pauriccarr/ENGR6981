@@ -1,0 +1,426 @@
+--- a/app/llm.py
++++ b/app/llm.py
+@@ -1,30 +1,72 @@
+ import json
+ import os
++import threading
++from contextlib import contextmanager
+ 
+ import httpx
+ 
+ OLLAMA_URL = os.environ.get("OLLAMA_SERVICE_URL", "http://ollama:11434").rstrip("/")
+-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3")
++OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3")   # default when the UI/request names no model
+ LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "240"))
+ 
++# Each scan / campaign runs in its own thread, so the model picked in the GUI is kept per thread:
++#   with llm.using(model): recommend(...)   ->  every chat_json inside uses that model
++_local = threading.local()
+ 
+-def chat_json(system: str, user: str) -> tuple[dict, dict]:
++
++def current_model() -> str:
++    return getattr(_local, "model", None) or OLLAMA_MODEL
++
++
++@contextmanager
++def using(model: str | None):
++    prev = getattr(_local, "model", None)
++    _local.model = model or None
++    try:
++        yield current_model()
++    finally:
++        _local.model = prev
++
++
++def chat_json(system: str, user: str, model: str | None = None) -> tuple[dict, dict]:
+     """One Ollama chat call in JSON mode. Returns (parsed JSON, usage)."""
++    model = model or current_model()
+     r = httpx.post(f"{OLLAMA_URL}/api/chat", timeout=httpx.Timeout(LLM_TIMEOUT, connect=5.0), json={
+-        "model": OLLAMA_MODEL,
++        "model": model,
+         "stream": False,
+         "format": "json",
+         "options": {"temperature": 0.2},
+         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+     })
+     if r.status_code >= 400:   # Ollama explains itself in the body, e.g. "model 'llama3.1' not found"
+-        raise RuntimeError(f"Ollama {r.status_code} for model {OLLAMA_MODEL}: {r.text[:200]}")
++        raise RuntimeError(f"Ollama {r.status_code} for model {model}: {r.text[:200]}")
+     body = r.json()
+     usage = {"input_tokens": body.get("prompt_eval_count", 0), "output_tokens": body.get("eval_count", 0),
+-             "model": body.get("model", OLLAMA_MODEL)}
++             "model": body.get("model", model),
++             "duration_s": round((body.get("total_duration") or 0) / 1e9, 2)}
+     return json.loads(body["message"]["content"]), usage
+ 
+ 
++def models() -> list[str]:
++    """Models pulled in Ollama (GET /api/tags), sorted. Empty list if Ollama is unreachable."""
++    try:
++        r = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=3.0)
++        r.raise_for_status()
++        return sorted(m["name"] for m in r.json().get("models", []) if m.get("name"))
++    except (httpx.HTTPError, ValueError, KeyError):
++        return []
++
++
++def resolve(model: str | None) -> str:
++    """The model to use for a request: the one asked for, or the env default.
++    Raises ValueError if Ollama is up and the model is not pulled ("llama3" matches "llama3:latest")."""
++    model = (model or "").strip() or OLLAMA_MODEL
++    have = models()
++    if have and model not in have and f"{model}:latest" not in have:
++        raise ValueError(f"model '{model}' is not pulled in Ollama (have: {', '.join(have)})")
++    return model
++
++
+ def available() -> bool:
+     try:
+         return httpx.get(f"{OLLAMA_URL}/api/tags", timeout=3.0).status_code == 200
+--- a/app/main.py
++++ b/app/main.py
+@@ -4,7 +4,7 @@
+ Config (env):
+     AGENTS              same JSON map as the dashboard (ConfigMap faultlab-dashboard)
+     OLLAMA_SERVICE_URL  in-cluster Ollama, e.g. http://ollama.pauric-test.svc.cluster.local:11434
+-    OLLAMA_MODEL        default llama3
++    OLLAMA_MODEL        default model (the GUI can pick another per scan/campaign, see /api/models)
+     RESULTS_DIR         where recommendations.json is written (default /results)
+     SCAN_ON_START       run a scan when the pod starts (default true)
+     SCAN_INTERVAL       seconds between automatic scans, 0 = off (default 0)
+@@ -43,7 +43,12 @@
+     _state["log"] += f"{time.strftime('%H:%M:%S')} {line}\n"
+ 
+ 
+-def _scan(only: list[str] | None, use_llm: bool):
++def _scan(only: list[str] | None, use_llm: bool, model: str | None = None):
++    with llm.using(model):
++        _scan_inner(only, use_llm)
++
++
++def _scan_inner(only: list[str] | None, use_llm: bool):
+     global _latest
+     try:
+         _state.update(log="", started_at=_now(), finished_at=None)
+@@ -51,7 +56,8 @@
+         names = [n for n in d["services"] if not only or n in only]
+         _log(f"discovered {len(d['services'])} services in '{d['namespace']}' via {d['source']}")
+         use_llm = use_llm and llm.available()
+-        _log(f"LLM {'on (' + llm.OLLAMA_MODEL + ')' if use_llm else 'off or unreachable, rules only'}")
++        _log(f"LLM {'on (' + llm.current_model() + ')' if use_llm else 'off or unreachable, rules only'}")
++        t_scan, llm_s = time.time(), 0.0
+         out = dict(_latest.get("services", {})) if only else {}
+         for i, name in enumerate(names, 1):
+             _state["progress"] = f"{i}/{len(names)} {name}"
+@@ -59,10 +65,12 @@
+             out[name] = recommend(d["services"][name], use_llm=use_llm)
+             out[name]["profile"] = d["services"][name]
+             err = out[name]["llm_error"]
++            llm_s += (out[name].get("llm_usage") or {}).get("duration_s") or 0
+             _log(f"{name}: {len(out[name]['recommendations'])} recs in {time.time() - t:.1f}s"
+                  + (f" (LLM error: {err})" if err else ""))
+         _latest = {"generated_at": _now(), "namespace": d["namespace"], "source": d["source"],
+-                   "llm": llm.OLLAMA_MODEL if use_llm else None, "services": out}
++                   "llm": llm.current_model() if use_llm else None,
++                   "elapsed_s": round(time.time() - t_scan, 1), "llm_seconds": round(llm_s, 1), "services": out}
+         try:
+             RESULTS.parent.mkdir(parents=True, exist_ok=True)
+             RESULTS.write_text(json.dumps(_latest, indent=2))
+@@ -75,12 +83,12 @@
+         _state.update(running=False, finished_at=_now(), progress="")
+ 
+ 
+-def start_scan(only=None, use_llm=True) -> bool:
++def start_scan(only=None, use_llm=True, model=None) -> bool:
+     with _lock:
+         if _state["running"]:
+             return False
+         _state["running"] = True
+-    threading.Thread(target=_scan, args=(only, use_llm), daemon=True).start()
++    threading.Thread(target=_scan, args=(only, use_llm, model), daemon=True).start()
+     return True
+ 
+ 
+@@ -99,7 +107,8 @@
+     try:
+         _camp.update(log="", started_at=_now(), finished_at=None, error=None, request=req)
+         rep = run_campaign(req["service"], budget=int(req.get("budget", 4)), rounds=int(req.get("rounds", 1)),
+-                           strategy=req.get("strategy", "llm"), use_llm=req.get("llm", True), log=_clog)
++                           strategy=req.get("strategy", "llm"), use_llm=req.get("llm", True), log=_clog,
++                           model=req.get("model"))
+         profile = rep.pop("_profile")
+         _campaigns.append(rep)
+         del _campaigns[:-20]
+@@ -160,10 +169,28 @@
+     return discover()
+ 
+ 
++def _model(body: dict) -> str | None:
++    """Validate the model a request asks for; 400 if Ollama is up and it isn't pulled."""
++    if not body.get("llm", True):
++        return None
++    try:
++        return llm.resolve(body.get("model"))
++    except ValueError as e:
++        raise HTTPException(400, str(e)) from e
++
++
++@app.get("/api/models")
++def models():
++    """Models the GUI can pick from: what Ollama has pulled, plus the env default."""
++    have = llm.models()
++    return {"default": llm.OLLAMA_MODEL, "models": have, "ollama_up": bool(have) or llm.available()}
++
++
+ @app.post("/api/scan")
+ def scan(body: dict | None = None):
++    """{"llm": true, "model": "qwen2.5:3b", "services": [...]}; model defaults to OLLAMA_MODEL"""
+     body = body or {}
+-    if not start_scan(body.get("services") or None, body.get("llm", True)):
++    if not start_scan(body.get("services") or None, body.get("llm", True), _model(body)):
+         return {"status": "busy"}
+     return {"status": "started"}
+ 
+@@ -201,11 +228,13 @@
+ 
+ @app.post("/api/campaign")
+ def campaign(body: dict):
+-    """{"service": "checkoutservice-agent", "budget": 4, "rounds": 1, "strategy": "llm|rules|all", "llm": true}"""
++    """{"service": "checkoutservice-agent", "budget": 4, "rounds": 1, "strategy": "llm|rules|all", "llm": true,
++        "model": "llama3.2:3b"}   model defaults to OLLAMA_MODEL"""
+     if not body.get("service"):
+         raise HTTPException(400, "service is required")
+     if body.get("strategy", "llm") not in ("llm", "rules", "all"):
+         raise HTTPException(400, "strategy must be llm, rules or all")
++    body = {**body, "model": _model(body)}
+     with _camp_lock:
+         if _camp["running"]:
+             return {"status": "busy"}
+@@ -223,9 +252,10 @@
+ @app.get("/api/campaigns")
+ def campaigns():
+     """Every saved campaign, one summary row each (for comparing strategies in the report)."""
+-    return [{"service": c["service"], "strategy": c["strategy"], "llm": c["llm"], "started_at": c["started_at"],
+-             "elapsed_s": c["elapsed_s"], "rounds": len(c["rounds"]), **c["score"],
+-             "llm_tokens": c["llm_usage"]["input_tokens"] + c["llm_usage"]["output_tokens"]} for c in _campaigns]
++    return [{"service": c["service"], "strategy": c["strategy"], "llm": c["llm"], "model": c["llm"],
++             "started_at": c["started_at"], "elapsed_s": c["elapsed_s"], "rounds": len(c["rounds"]), **c["score"],
++             "llm_tokens": c["llm_usage"]["input_tokens"] + c["llm_usage"]["output_tokens"],
++             "llm_seconds": c["llm_usage"].get("llm_seconds")} for c in _campaigns]
+ 
+ 
+ @app.get("/api/canary-fault/{service}")
+--- a/app/campaign.py
++++ b/app/campaign.py
+@@ -206,7 +206,13 @@
+ 
+ 
+ def run_campaign(service: str, budget: int = 4, rounds: int = 1, strategy: str = "llm",
+-                 use_llm: bool = True, log=print) -> dict:
++                 use_llm: bool = True, log=print, model: str | None = None) -> dict:
++    """model: Ollama model for every LLM call in this campaign (None = OLLAMA_MODEL env default)."""
++    with llm.using(model):
++        return _run_campaign(service, budget, rounds, strategy, use_llm, log)
++
++
++def _run_campaign(service: str, budget: int, rounds: int, strategy: str, use_llm: bool, log) -> dict:
+     t_start = time.time()
+     d = discover()
+     p = _find(d, service)
+@@ -216,7 +222,8 @@
+     use_llm = use_llm and llm.available()
+     if strategy == "llm" and not use_llm:
+         log("LLM unreachable: planning with rules")
+-    log(f"campaign on {p['name']} ({agent['url']}): strategy={strategy}, budget={budget}, rounds={rounds}")
++    log(f"campaign on {p['name']} ({agent['url']}): strategy={strategy}, budget={budget}, rounds={rounds}, "
++        f"model={llm.current_model() if use_llm else 'none (rules only)'}")
+ 
+     # results history: the agent's /ui/results only holds its last run, so keep every row here
+     with httpx.Client(timeout=10.0) as c:
+@@ -225,8 +232,8 @@
+     before = dict(agent.get("results") or {})
+ 
+     report = {"service": p["name"], "agent_url": agent["url"], "strategy": strategy, "budget": budget,
+-              "llm": llm.OLLAMA_MODEL if use_llm else None, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+-              "rounds": [], "llm_usage": {"input_tokens": 0, "output_tokens": 0}}
++              "llm": llm.current_model() if use_llm else None, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
++              "rounds": [], "llm_usage": {"input_tokens": 0, "output_tokens": 0, "llm_seconds": 0.0}}
+     done: set = set()
+     for n in range(1, rounds + 1):
+         rec = recommend(p, use_llm=use_llm)
+@@ -295,6 +302,8 @@
+     if usage:
+         for k in ("input_tokens", "output_tokens"):
+             report["llm_usage"][k] += usage.get(k, 0) or 0
++        u = report["llm_usage"]
++        u["llm_seconds"] = round(u.get("llm_seconds", 0) + (usage.get("duration_s") or 0), 2)
+ 
+ 
+ # ── canary ────────────────────────────────────────────────────────────────────
+--- a/app/ui.html
++++ b/app/ui.html
+@@ -51,6 +51,7 @@
+ <div class="bar">
+   <button class="primary" id="scan">Scan (rules + LLM)</button>
+   <button id="scanRules">Scan (rules only)</button>
++  <label class="msg">model <select id="model" title="Ollama model used by the LLM steps"><option value="">loading…</option></select></label>
+   <label class="msg"><input type="checkbox" id="hideExisting" checked> hide modes that already exist</label>
+   <span class="msg" id="status"></span>
+ </div>
+@@ -78,7 +79,7 @@
+   svcs.sort((a, b) => (b.is_agent - a.is_agent) || a.service.localeCompare(b.service));
+   const when = data.generated_at ? new Date(data.generated_at).toLocaleString() : "";
+   el.innerHTML = `<p class="msg">Last scan: ${esc(when)} · namespace <b>${esc(data.namespace)}</b> via ${esc(data.source)}
+-      · LLM: ${esc(data.llm || "off")}</p>` + svcs.map(s => {
++      · LLM: ${esc(data.llm || "off")}${data.elapsed_s != null ? ` · ${data.elapsed_s}s (LLM ${data.llm_seconds}s)` : ""}</p>` + svcs.map(s => {
+     const p = s.profile || {};
+     const recs = (s.recommendations || []).filter(r => !hideExisting || r.status !== "exists");
+     const modes = ((p.agent || {}).modes || []);
+@@ -110,7 +111,22 @@
+ 
+ // ── automated campaign box (same code in the recommender page and the FaultLab dashboard tab) ──
+ // base: "api/" on the recommender page, "api/recommender/" in the dashboard
+-function campaignUI(el, base, services) {
++// ── model picker (same code in the recommender page and the FaultLab dashboard tab) ──
++// fills <select> from GET {base}models; the choice is remembered in the browser and sent with scans and campaigns
++async function modelPicker(sel, base) {
++  const saved = localStorage.getItem("recommenderModel");
++  try {
++    const m = await (await fetch(base + "models")).json();
++    const names = [...new Set([m.default, ...m.models])];
++    sel.innerHTML = names.map(n => `<option value="${esc(n)}">${esc(n)}${n === m.default ? " (default)" : ""}${
++      m.models.length && !m.models.includes(n) && !m.models.includes(n + ":latest") ? " – not pulled" : ""}</option>`).join("");
++    sel.value = names.includes(saved) ? saved : m.default;
++    sel.title = m.ollama_up ? "Ollama model used by the LLM steps" : "Ollama unreachable: scans fall back to rules only";
++  } catch (e) { sel.innerHTML = `<option value="">default model</option>`; }
++  sel.onchange = () => localStorage.setItem("recommenderModel", sel.value);
++}
++
++function campaignUI(el, base, services, getModel = () => "") {
+   const opts = services.map(s => `<option>${esc(s)}</option>`).join("");
+   el.innerHTML = `<section class="svc"><header><b>Automated campaign</b>
+       <span class="meta">the recommender picks the faults, runs them on the agent's test runner, checks the result and re-ranks</span></header>
+@@ -129,7 +145,8 @@
+   const draw = c => {
+     if (!c) { q("#cOut").innerHTML = `<p class="msg">No campaign yet.</p>`; return; }
+     const sc = c.score, cp = c.canary_pick || {};
+-    q("#cOut").innerHTML = `<p class="msg">${esc(c.service)} · ${esc(c.strategy)} · ${esc(c.finished_at)} · ${c.elapsed_s}s ·
++    q("#cOut").innerHTML = `<p class="msg">${esc(c.service)} · ${esc(c.strategy)} · model ${esc(c.llm || "none")} · ${esc(c.finished_at)} · ${c.elapsed_s}s
++        (LLM ${c.llm_usage && c.llm_usage.llm_seconds != null ? c.llm_usage.llm_seconds + "s, " : ""}${c.llm_usage ? c.llm_usage.input_tokens + c.llm_usage.output_tokens : 0} tokens) ·
+         ${sc.faults_run} faults run, <b>${sc.caught}</b> caught, <b style="color:var(--bad,#b91c1c)">${sc.gaps.length}</b> gap(s)
+         ${sc.gaps.length ? "(" + esc(sc.gaps.join(", ")) + ")" : ""} · control ${sc.control_clean ? "clean" : "NOT clean"}
+         · predictions: infection point ${sc.hypothesis_infection_point_acc ?? "–"}, detection ${sc.hypothesis_detection_acc ?? "–"}
+@@ -160,7 +177,8 @@
+   };
+   q("#cRun").onclick = async () => {
+     const body = { service: q("#cSvc").value, strategy: q("#cStrat").value,
+-                   budget: +q("#cBudget").value || 4, rounds: +q("#cRounds").value || 1 };
++                   budget: +q("#cBudget").value || 4, rounds: +q("#cRounds").value || 1,
++                   model: getModel() || undefined };
+     const r = await (await fetch(base + "campaign", { method: "POST", headers: {"Content-Type": "application/json"},
+                                                     body: JSON.stringify(body) })).json();
+     q("#cStatus").textContent = r.status === "busy" ? "A campaign is already running" : r.detail || "Started";
+@@ -184,7 +202,7 @@
+ 
+ async function scan(llm) {
+   const r = await api("scan", { method: "POST", headers: {"Content-Type": "application/json"},
+-                                body: JSON.stringify({ llm }) });
++                                body: JSON.stringify({ llm, model: $("#model").value || undefined }) });
+   $("#status").textContent = r.status === "busy" ? "A scan is already running" : "Started";
+   setTimeout(refresh, 500);
+ }
+@@ -192,8 +210,9 @@
+ $("#scan").onclick = () => scan(true);
+ $("#scanRules").onclick = () => scan(false);
+ $("#hideExisting").onchange = draw;
++modelPicker($("#model"), API);
+ api("services").then(d => campaignUI($("#campaign"), API,
+-  Object.keys(d.services).filter(k => d.services[k].agent))).catch(() => {});
++  Object.keys(d.services).filter(k => d.services[k].agent), () => $("#model").value)).catch(() => {});
+ refresh().catch(e => { $("#recs").innerHTML = `<p class="msg">${esc(e.message)}</p>`; });
+ </script>
+ </body>
+--- a/dashboard/index.html
++++ b/dashboard/index.html
+@@ -203,7 +203,7 @@
+   svcs.sort((a, b) => (b.is_agent - a.is_agent) || a.service.localeCompare(b.service));
+   const when = data.generated_at ? new Date(data.generated_at).toLocaleString() : "";
+   el.innerHTML = `<p class="msg">Last scan: ${esc(when)} · namespace <b>${esc(data.namespace)}</b> via ${esc(data.source)}
+-      · LLM: ${esc(data.llm || "off")}</p>` + svcs.map(s => {
++      · LLM: ${esc(data.llm || "off")}${data.elapsed_s != null ? ` · ${data.elapsed_s}s (LLM ${data.llm_seconds}s)` : ""}</p>` + svcs.map(s => {
+     const p = s.profile || {};
+     const recs = (s.recommendations || []).filter(r => !hideExisting || r.status !== "exists");
+     const modes = ((p.agent || {}).modes || []);
+@@ -236,7 +236,22 @@
+ let recData = {}, recTimer;
+ // ── automated campaign box (same code in the recommender page and the FaultLab dashboard tab) ──
+ // base: "api/" on the recommender page, "api/recommender/" in the dashboard
+-function campaignUI(el, base, services) {
++// ── model picker (same code in the recommender page and the FaultLab dashboard tab) ──
++// fills <select> from GET {base}models; the choice is remembered in the browser and sent with scans and campaigns
++async function modelPicker(sel, base) {
++  const saved = localStorage.getItem("recommenderModel");
++  try {
++    const m = await (await fetch(base + "models")).json();
++    const names = [...new Set([m.default, ...m.models])];
++    sel.innerHTML = names.map(n => `<option value="${esc(n)}">${esc(n)}${n === m.default ? " (default)" : ""}${
++      m.models.length && !m.models.includes(n) && !m.models.includes(n + ":latest") ? " – not pulled" : ""}</option>`).join("");
++    sel.value = names.includes(saved) ? saved : m.default;
++    sel.title = m.ollama_up ? "Ollama model used by the LLM steps" : "Ollama unreachable: scans fall back to rules only";
++  } catch (e) { sel.innerHTML = `<option value="">default model</option>`; }
++  sel.onchange = () => localStorage.setItem("recommenderModel", sel.value);
++}
++
++function campaignUI(el, base, services, getModel = () => "") {
+   const opts = services.map(s => `<option>${esc(s)}</option>`).join("");
+   el.innerHTML = `<section class="svc"><header><b>Automated campaign</b>
+       <span class="meta">the recommender picks the faults, runs them on the agent's test runner, checks the result and re-ranks</span></header>
+@@ -255,7 +270,8 @@
+   const draw = c => {
+     if (!c) { q("#cOut").innerHTML = `<p class="msg">No campaign yet.</p>`; return; }
+     const sc = c.score, cp = c.canary_pick || {};
+-    q("#cOut").innerHTML = `<p class="msg">${esc(c.service)} · ${esc(c.strategy)} · ${esc(c.finished_at)} · ${c.elapsed_s}s ·
++    q("#cOut").innerHTML = `<p class="msg">${esc(c.service)} · ${esc(c.strategy)} · model ${esc(c.llm || "none")} · ${esc(c.finished_at)} · ${c.elapsed_s}s
++        (LLM ${c.llm_usage && c.llm_usage.llm_seconds != null ? c.llm_usage.llm_seconds + "s, " : ""}${c.llm_usage ? c.llm_usage.input_tokens + c.llm_usage.output_tokens : 0} tokens) ·
+         ${sc.faults_run} faults run, <b>${sc.caught}</b> caught, <b style="color:var(--bad,#b91c1c)">${sc.gaps.length}</b> gap(s)
+         ${sc.gaps.length ? "(" + esc(sc.gaps.join(", ")) + ")" : ""} · control ${sc.control_clean ? "clean" : "NOT clean"}
+         · predictions: infection point ${sc.hypothesis_infection_point_acc ?? "–"}, detection ${sc.hypothesis_detection_acc ?? "–"}
+@@ -286,7 +302,8 @@
+   };
+   q("#cRun").onclick = async () => {
+     const body = { service: q("#cSvc").value, strategy: q("#cStrat").value,
+-                   budget: +q("#cBudget").value || 4, rounds: +q("#cRounds").value || 1 };
++                   budget: +q("#cBudget").value || 4, rounds: +q("#cRounds").value || 1,
++                   model: getModel() || undefined };
+     const r = await (await fetch(base + "campaign", { method: "POST", headers: {"Content-Type": "application/json"},
+                                                     body: JSON.stringify(body) })).json();
+     q("#cStatus").textContent = r.status === "busy" ? "A campaign is already running" : r.detail || "Started";
+@@ -300,6 +317,7 @@
+     <div class="bar">
+       <button class="primary" id="scan">Scan (rules + LLM)</button>
+       <button id="scanRules">Scan (rules only)</button>
++      <label class="msg">model <select id="model" title="Ollama model used by the LLM steps"><option value="">loading…</option></select></label>
+       <label class="msg"><input type="checkbox" id="hideExisting" checked> hide modes that already exist</label>
+       <span class="msg" id="status"></span>
+     </div>
+@@ -310,7 +328,7 @@
+   const scan = async llm => {
+     try {
+       const r = await api("api/recommender/scan", { method: "POST", headers: {"Content-Type":"application/json"},
+-                                                   body: JSON.stringify({ llm }) });
++                                                   body: JSON.stringify({ llm, model: $("#model").value || undefined }) });
+       $("#status").textContent = r.status === "busy" ? "A scan is already running" : "Started";
+     } catch (e) { $("#status").textContent = e.message; }
+     recTimer = setTimeout(refreshRecs, 500);
+@@ -331,8 +349,9 @@
+   $("#scan").onclick = () => scan(true);
+   $("#scanRules").onclick = () => scan(false);
+   $("#hideExisting").onchange = draw;
++  modelPicker($("#model"), "api/recommender/");
+   api("api/recommender/services").then(d => campaignUI($("#campaign"), "api/recommender/",
+-    Object.keys(d.services).filter(k => d.services[k].agent))).catch(() => {});
++    Object.keys(d.services).filter(k => d.services[k].agent), () => $("#model").value)).catch(() => {});
+   refreshRecs();
+ }
+ 

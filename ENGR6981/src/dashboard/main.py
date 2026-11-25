@@ -5,6 +5,7 @@ Config (env):
     AGENTS     JSON map name -> base URL, e.g.
                {"email":"http://emailservice:5000","ad":"http://adserviceagent:8080"}
     DATA_DIR   optional directory where /api/export also saves a timestamped copy (e.g. a PVC mount)
+    RECOMMENDER_URL  optional fault-recommender base URL, e.g. http://fault-recommender:8080
 """
 import json
 import os
@@ -12,11 +13,12 @@ import time
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 AGENTS = json.loads(os.environ.get("AGENTS", "{}"))
 DATA_DIR = os.environ.get("DATA_DIR")
+RECOMMENDER = os.environ.get("RECOMMENDER_URL", "").rstrip("/")
 TIMEOUT = httpx.Timeout(10.0, connect=3.0)
 
 app = FastAPI(title="Fault Injection Dashboard")
@@ -42,6 +44,27 @@ async def call(method: str, name: str, path: str, **kw):
         return r.json()
     except ValueError as e:
         raise HTTPException(502, f"{name} returned non-JSON for {path}") from e
+
+
+# Recommender routes come before /api/{name}/... so "recommender" is never treated as an agent name
+@app.get("/api/recommender/enabled")
+def recommender_enabled():
+    return {"enabled": bool(RECOMMENDER)}
+
+
+@app.api_route("/api/recommender/{path:path}", methods=["GET", "POST"])
+async def recommender(path: str, request: Request):
+    if not RECOMMENDER:
+        raise HTTPException(404, "RECOMMENDER_URL is not set")
+    url = f"{RECOMMENDER}/api/{path}"
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as c:
+            r = await c.request(request.method, url, content=await request.body(),
+                                headers={"Content-Type": request.headers.get("content-type", "application/json")})
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"recommender unreachable at {url}: {type(e).__name__}") from e
+    return Response(r.content, status_code=r.status_code,
+                    media_type=r.headers.get("content-type", "application/json"))
 
 
 @app.get("/api/agents")
@@ -110,3 +133,4 @@ def healthz():
 @app.get("/", response_class=HTMLResponse)
 def index():
     return (Path(__file__).with_name("index.html")).read_text()
+
