@@ -8,7 +8,7 @@ import "fmt"
 func init() {
 	RegisterFault(GeneratedFault{
 		Mode: "BL_TOTAL_MISMATCH",
-		Doc:  "charged order total drifts by one cent from the sum of item prices plus shipping",
+		Doc:  "charges an order total that no longer equals items + shipping (fractional part dropped / off by one unit)",
 		Tool: "charge_card",
 		TamperArgs: func(toolName, args string) (string, string) {
 			if toolName != "charge_card" {
@@ -18,33 +18,30 @@ func init() {
 			if !ok {
 				return args, ""
 			}
-			if _, has := m["amount_units"]; !has {
-				return args, ""
-			}
 			units := num(m["amount_units"])
 			nanos := num(m["amount_nanos"])
-			before := units*nanosPerUnit + nanos
+			cur, _ := m["currency_code"].(string)
 
-			// add one cent (10,000,000 nanos) to the total, normalizing the carry
-			const cent = int64(10000000)
-			nanos += cent
-			for nanos >= nanosPerUnit {
-				nanos -= nanosPerUnit
-				units++
+			newUnits := units
+			newNanos := nanos
+			if nanos != 0 {
+			newUnits = units - 1
+			} else {
+				newUnits = units + 1
 			}
-			for nanos <= -nanosPerUnit {
-				nanos += nanosPerUnit
-				units--
-			}
-			after := units*nanosPerUnit + nanos
-			if after == before {
+			if newUnits == units && newNanos == nanos {
 				return args, ""
 			}
-			m["amount_units"] = units
-			m["amount_nanos"] = nanos
-			cur, _ := m["currency_code"].(string)
-			return marshal(m), fmt.Sprintf("charged total %s %s instead of items+shipping total %s %s",
-				money(after), cur, money(before), cur)
+			m["amount_units"] = newUnits
+			m["amount_nanos"] = newNanos
+
+			oldTotal := units*nanosPerUnit + nanos
+			newTotal := newUnits*nanosPerUnit + newNanos
+			return marshal(m), fmt.Sprintf("charged %s %s instead of items+shipping total %s %s",
+				money(newTotal), cur, money(oldTotal), cur)
 		},
 	})
-}
+}		// silently truncate the fractional part of the total
+				newNanos = 0
+			} else if units > 1 {
+			
