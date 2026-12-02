@@ -243,10 +243,16 @@ async function modelPicker(sel, base) {
   try {
     const m = await (await fetch(base + "models")).json();
     const names = [...new Set([m.default, ...m.models])];
-    sel.innerHTML = names.map(n => `<option value="${esc(n)}">${esc(n)}${n === m.default ? " (default)" : ""}${
-      m.models.length && !m.models.includes(n) && !m.models.includes(n + ":latest") ? " – not pulled" : ""}</option>`).join("");
-    sel.value = names.includes(saved) ? saved : m.default;
-    sel.title = m.ollama_up ? "Ollama model used by the LLM steps" : "Ollama unreachable: scans fall back to rules only";
+    const c = m.claude || { available: false, models: [] };
+    sel.innerHTML = `<optgroup label="Ollama (in cluster)">` + names.map(n => `<option value="${esc(n)}">${esc(n)}${n === m.default ? " (default)" : ""}${
+      m.models.length && !m.models.includes(n) && !m.models.includes(n + ":latest") ? " – not pulled" : ""}</option>`).join("") + `</optgroup>`
+      + (c.models.length ? `<optgroup label="Claude (Anthropic API)${c.available ? "" : " – no key: create the anthropic-api Secret"}">` + c.models.map(n =>
+        `<option value="${esc(n)}"${c.available ? "" : " disabled"}>${esc(n)}</option>`).join("") + `</optgroup>` : "");
+    const usable = [...names, ...(c.available ? c.models : [])];
+    sel.value = usable.includes(saved) ? saved : m.default;
+    const upd = () => sel.title = sel.value.startsWith("claude-") ? "Claude (Anthropic API) used by the LLM steps"
+      : m.ollama_up ? "Ollama model used by the LLM steps" : "Ollama unreachable: scans fall back to rules only";
+    upd(); sel.addEventListener("change", upd);
   } catch (e) { sel.innerHTML = `<option value="">default model</option>`; }
   sel.onchange = () => localStorage.setItem("recommenderModel", sel.value);
 }
@@ -317,7 +323,7 @@ async function renderRecPanel() {
     <div class="bar">
       <button class="primary" id="scan">Scan (rules + LLM)</button>
       <button id="scanRules">Scan (rules only)</button>
-      <label class="msg">model <select id="model" title="Ollama model used by the LLM steps"><option value="">loading…</option></select></label>
+      <label class="msg">model <select id="model" title="Model used by the LLM steps (Ollama or Claude)"><option value="">loading…</option></select></label>
       <label class="msg"><input type="checkbox" id="hideExisting" checked> hide modes that already exist</label>
       <span class="msg" id="status"></span>
     </div>

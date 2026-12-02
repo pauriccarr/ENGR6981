@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fault Injection Dashboard</title>
+<style>
+  :root { --bg:#fff; --fg:#1f2328; --muted:#656d76; --line:#d0d7de; --head:#f6f8fa;
+          --accent:#2563eb; --ok:#15803d; --bad:#b91c1c; --log:#0d1117; --logfg:#e6edf3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --line:#30363d; --head:#161b22;
+            --accent:#4493f8; --ok:#3fb950; --bad:#f85149; --log:#010409; --logfg:#e6edf3; } }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg);
+         margin:0 auto; max-width:1000px; padding:1.5rem 1rem 4rem; }
+  h1 { font-size:1.35rem; margin:0 0 .25rem; }
+  .sub { color:var(--muted); margin:0 0 1.2rem; font-size:.9rem; }
+  .bar { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center; margin-bottom:1rem; }
+  .tabs { display:flex; gap:.25rem; border-bottom:1px solid var(--line); margin-bottom:1rem; flex-wrap:wrap; }
+  .tab { padding:.5rem .9rem; border:1px solid transparent; border-bottom:none; background:none;
+         color:var(--muted); cursor:pointer; border-radius:6px 6px 0 0; font-size:.95rem; }
+  .tab.active { color:var(--fg); border-color:var(--line); background:var(--bg); margin-bottom:-1px;
+                font-weight:600; }
+  .tab .dot { display:inline-block; width:.5rem; height:.5rem; border-radius:50%; margin-left:.4rem;
+              background:var(--muted); }
+  .tab .dot.run { background:var(--accent); } .tab .dot.err { background:var(--bad); }
+  button { padding:.45rem .9rem; border:1px solid var(--line); border-radius:6px; background:var(--head);
+           color:var(--fg); cursor:pointer; font-size:.9rem; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .modes { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:.35rem .8rem;
+           margin:.8rem 0; }
+  .modes label { display:flex; gap:.4rem; align-items:center; font-family:ui-monospace,monospace; font-size:.85rem; }
+  table { border-collapse:collapse; width:100%; font-size:.88rem; margin-top:.8rem; }
+  th, td { border:1px solid var(--line); padding:.4rem .6rem; text-align:left; vertical-align:top; }
+  th { background:var(--head); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; }
+  .msg { color:var(--muted); font-size:.88rem; }
+  .err { color:var(--bad); font-size:.9rem; margin:.5rem 0; }
+  pre { background:var(--log); color:var(--logfg); padding:.8rem; border-radius:6px; max-height:300px;
+        overflow:auto; font-size:.78rem; white-space:pre-wrap; }
+  details summary { cursor:pointer; color:var(--muted); font-size:.9rem; margin-top:1rem; }
+  /* recommendations tab (copied from fault-recommender ui.html) */
+  .svc { border:1px solid var(--line); border-radius:8px; margin:1rem 0; overflow:hidden; }
+  .svc > header { background:var(--head); padding:.6rem .8rem; display:flex; gap:.6rem; flex-wrap:wrap; align-items:baseline; }
+  .svc > header b { font-size:1rem; }
+  .svc .meta { color:var(--muted); font-size:.82rem; }
+  .svc .summary { padding:.5rem .8rem 0; font-size:.9rem; }
+  .rt { border-collapse:collapse; width:100%; font-size:.86rem; }
+  .rt th, .rt td { border-top:1px solid var(--line); padding:.4rem .6rem; text-align:left; vertical-align:top; }
+  .rt th { font-weight:600; color:var(--muted); font-size:.8rem; }
+  .rt code { font-family:ui-monospace,monospace; font-size:.82rem; }
+  .pill { display:inline-block; padding:0 .45rem; border-radius:999px; font-size:.75rem; border:1px solid var(--line); }
+  .p-high { color:var(--bad); border-color:var(--bad); } .p-medium { color:var(--warn); border-color:var(--warn); }
+  .p-low { color:var(--muted); }
+  .st-exists { opacity:.55; }
+  .rt details summary { margin:0; font-size:.8rem; }
+  .rt dl { display:grid; grid-template-columns:max-content 1fr; gap:.2rem .6rem; margin:.4rem 0; font-size:.82rem; }
+  .rt dt { color:var(--muted); }
+  .rt pre { max-height:200px; }
+  :root { --warn:#b45309; }
+  @media (prefers-color-scheme: dark) { :root { --warn:#d29922; } }
+</style>
+</head>
+<body>
+<h1>Fault Injection Dashboard</h1>
+<p class="sub">Runs each agent's fault-injection test suite inside its own pod and collects the results.</p>
+
+<div class="bar">
+  <button class="primary" id="runAll">Run all agents</button>
+  <button id="export">Download combined JSON</button>
+  <span class="msg" id="global"></span>
+</div>
+
+<div class="tabs" id="tabs"></div>
+<div id="panel"></div>
+
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+let agents = [], current = null;
+const REC = "__recommendations";  // pseudo-tab for the fault-recommender
+let recEnabled = false;
+const modes = {};      // agent -> list of modes
+const selected = {};   // agent -> Set of selected modes
+const last = {};       // agent -> {running, err}
+const timers = {};
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  let body = null;
+  try { body = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error((body && body.detail) || `HTTP ${r.status}`);
+  return body;
+}
+
+function renderTabs() {
+  $("#tabs").innerHTML = (recEnabled ? [...agents, REC] : agents).map(a => {
+    if (a === REC) return `<button class="tab ${a === current ? "active" : ""}" data-a="${REC}">★ recommendations</button>`;
+    const st = last[a] || {};
+    const dot = st.err ? "err" : st.running ? "run" : "";
+    return `<button class="tab ${a === current ? "active" : ""}" data-a="${esc(a)}">${esc(a)}<span class="dot ${dot}"></span></button>`;
+  }).join("");
+  document.querySelectorAll(".tab").forEach(b => b.onclick = () => { current = b.dataset.a; renderTabs(); renderPanel(); });
+}
+
+async function loadModes(a) {
+  if (modes[a]) return;
+  try {
+    const m = await api(`api/${a}/modes`);
+    modes[a] = m.modes || [];
+    selected[a] = new Set(modes[a]);
+    last[a] = { ...(last[a] || {}), err: null };
+  } catch (e) { last[a] = { err: e.message }; modes[a] = []; selected[a] = new Set(); }
+}
+
+async function renderPanel() {
+  const a = current; if (!a) { $("#panel").innerHTML = ""; return; }
+  if (a === REC) return renderRecPanel();
+  await loadModes(a);
+  const err = (last[a] || {}).err;
+  $("#panel").innerHTML = `
+    ${err ? `<div class="err">${esc(err)}</div>` : ""}
+    <div class="modes">${modes[a].map(m =>
+      `<label><input type="checkbox" value="${esc(m)}" ${selected[a].has(m) ? "checked" : ""}> ${esc(m)}</label>`).join("")}</div>
+    <div class="bar">
+      <button class="primary" id="run">Run selected</button>
+      <button id="selAll">Select all</button><button id="selNone">Clear</button>
+      <button id="reload">Refresh</button>
+      <span class="msg" id="status"></span>
+    </div>
+    <div id="results"></div>
+    <details><summary>Log</summary><pre id="log">(no run yet)</pre></details>`;
+  document.querySelectorAll(".modes input").forEach(cb => cb.onchange = () =>
+    cb.checked ? selected[a].add(cb.value) : selected[a].delete(cb.value));
+  $("#selAll").onclick = () => { modes[a].forEach(m => selected[a].add(m)); renderPanel(); };
+  $("#selNone").onclick = () => { selected[a].clear(); renderPanel(); };
+  $("#reload").onclick = () => refresh(a);
+  $("#run").onclick = () => start(a);
+  refresh(a);
+}
+
+async function start(a) {
+  const chosen = [...selected[a]];
+  if (!chosen.length) { $("#status").textContent = "Select at least one mode"; return; }
+  try {
+    const r = await api(`api/${a}/run`, { method: "POST", headers: {"Content-Type":"application/json"},
+                                          body: JSON.stringify({ modes: chosen }) });
+    $("#status").textContent = r.status === "busy" ? "A run is already in progress" : "Started";
+  } catch (e) { last[a] = { err: e.message }; renderTabs(); renderPanel(); return; }
+  poll(a);
+}
+
+function poll(a) {
+  clearTimeout(timers[a]);
+  refresh(a).then(running => { if (running) timers[a] = setTimeout(() => poll(a), 1500); });
+}
+
+async function refresh(a) {
+  let running = false;
+  try {
+    const s = await api(`api/${a}/status`);
+    running = !!s.running;
+    last[a] = { running, err: null };
+    if (a === current) {
+      $("#status") && ($("#status").textContent = running ? "Running…" :
+        s.finished_at ? `Finished (exit ${s.returncode})` : "Idle");
+      $("#log") && ($("#log").textContent = s.log || (running ? "(running…)" : "(no run yet)"));
+      $("#run") && ($("#run").disabled = running);
+    }
+    const r = await api(`api/${a}/results`);
+    if (a === current) renderResults(r);
+  } catch (e) { last[a] = { running: false, err: e.message }; if (a === current) { $("#status") && ($("#status").textContent = e.message); } }
+  renderTabs();
+  return running;
+}
+
+function renderResults(r) {
+  const rows = r.results || [];
+  if (!rows.length) { $("#results").innerHTML = `<p class="msg">No results yet.</p>`; return; }
+  const withEvidence = rows.filter(x => x.fault_mode !== "NONE" && !x.error &&
+                                  ((x.steps_lost || []).length || x.infection_point)).length;
+  const faults = rows.filter(x => x.fault_mode !== "NONE").length;
+  const when = r.generated_at ? new Date(r.generated_at).toLocaleString() : "";
+  $("#results").innerHTML = `
+    <p class="msg">Last run: ${esc(when)} — faults with evidence: <b>${withEvidence} / ${faults}</b></p>
+    <table><thead><tr><th>Mode</th><th>Steps reached</th><th>Lost</th><th>Infection point</th><th>Prop.</th></tr></thead><tbody>
+    ${rows.map(x => x.error
+      ? `<tr><td>${esc(x.fault_mode)}</td><td colspan="4" class="bad">ERROR: ${esc(x.error)}</td></tr>`
+      : `<tr><td>${esc(x.fault_mode)}</td><td>${esc((x.steps_reached || []).join(" → "))}</td>
+         <td class="${(x.steps_lost || []).length ? "bad" : ""}">${esc((x.steps_lost || []).join(", ") || "-")}</td>
+         <td class="${x.infection_point ? "bad" : "ok"}">${esc(x.infection_point || "none")}</td>
+         <td>${esc(x.propagation_depth)}</td></tr>`).join("")}
+    </tbody></table>`;
+}
+
+// ── Recommendations tab ──────────────────────────────────────────────────────
+// renderRecs is shared with the FaultLab dashboard tab
+function renderRecs(el, data, hideExisting) {
+  const svcs = Object.values(data.services || {});
+  if (!svcs.length) { el.innerHTML = `<p class="msg">No recommendations yet. Run a scan.</p>`; return; }
+  svcs.sort((a, b) => (b.is_agent - a.is_agent) || a.service.localeCompare(b.service));
+  const when = data.generated_at ? new Date(data.generated_at).toLocaleString() : "";
+  el.innerHTML = `<p class="msg">Last scan: ${esc(when)} · namespace <b>${esc(data.namespace)}</b> via ${esc(data.source)}
+      · LLM: ${esc(data.llm || "off")}${data.elapsed_s != null ? ` · ${data.elapsed_s}s (LLM ${data.llm_seconds}s)` : ""}</p>` + svcs.map(s => {
+    const p = s.profile || {};
+    const recs = (s.recommendations || []).filter(r => !hideExisting || r.status !== "exists");
+    const modes = ((p.agent || {}).modes || []);
+    return `<section class="svc">
+      <header><b>${esc(s.service)}</b>
+        <span class="pill">${s.is_agent ? "agent" : "service"}</span>
+        <span class="meta">${p.grpc ? esc(p.grpc.service) + " · " + esc(p.grpc.methods.join(", ")) : ""}</span>
+        <span class="meta">calls: ${esc((p.depends_on || []).join(", ") || "-")} · called by: ${esc((p.called_by || []).join(", ") || "-")}</span>
+        ${modes.length ? `<span class="meta">has: ${esc(modes.join(" "))}</span>` : ""}
+        ${s.recommendations.some(r => r.stub && r.status === "new") ? `<a class="meta" href="api/recommender/recommendations/${encodeURIComponent(s.service)}/stubs" target="_blank">code stubs</a>` : ""}
+      </header>
+      ${s.summary ? `<div class="summary">${esc(s.summary)}</div>` : ""}
+      ${s.llm_error ? `<div class="summary msg">LLM skipped: ${esc(s.llm_error)}</div>` : ""}
+      <table class="rt"><thead><tr><th>Priority</th><th>Fault</th><th>Target</th><th>Why</th></tr></thead><tbody>
+      ${recs.map(r => `<tr class="st-${esc(r.status)}">
+        <td><span class="pill p-${esc(r.priority)}">${esc(r.priority)}</span></td>
+        <td><code>${esc(r.id)}</code><br>${esc(r.title)}<br><span class="msg">${esc(r.category)} · ${esc(r.source)}${r.status !== "new" ? " · " + esc(r.status) : ""}</span></td>
+        <td>${esc(r.target)}</td>
+        <td>${esc(r.rationale)}
+          <details><summary>details</summary><dl>
+            <dt>Inject</dt><dd>${esc(r.inject)}</dd>
+            <dt>Symptom</dt><dd>${esc(r.expected_symptom)}</dd>
+            <dt>Detect</dt><dd>${esc(r.detect)}</dd></dl>
+            ${r.stub ? `<pre>${esc(r.stub)}</pre>` : ""}</details></td></tr>`).join("")
+        || `<tr><td colspan="4" class="msg">Nothing new to suggest.</td></tr>`}
+      </tbody></table></section>`;
+  }).join("");
+}
+
+let recData = {}, recTimer;
+// ── automated campaign box (same code in the recommender page and the FaultLab dashboard tab) ──
+// base: "api/" on the recommender page, "api/recommender/" in the dashboard
+// ── model picker (same code in the recommender page and the FaultLab dashboard tab) ──
+// fills <select> from GET {base}models; the choice is remembered in the browser and sent with scans and campaigns
+async function modelPicker(sel, base) {
+  const saved = localStorage.getItem("recommenderModel");
+  try {
+    const m = await (await fetch(base + "models")).json();
+    const names = [...new Set([m.default, ...m.models])];
+    const c = m.claude || { available: false, models: [] };
+    sel.innerHTML = `<optgroup label="Ollama (in cluster)">` + names.map(n => `<option value="${esc(n)}">${esc(n)}${n === m.default ? " (default)" : ""}${
+      m.models.length && !m.models.includes(n) && !m.models.includes(n + ":latest") ? " – not pulled" : ""}</option>`).join("") + `</optgroup>`
+      + (c.models.length ? `<optgroup label="Claude (Anthropic API)${c.available ? "" : " – no key: create the anthropic-api Secret"}">` + c.models.map(n =>
+        `<option value="${esc(n)}"${c.available ? "" : " disabled"}>${esc(n)}</option>`).join("") + `</optgroup>` : "");
+    const usable = [...names, ...(c.available ? c.models : [])];
+    sel.value = usable.includes(saved) ? saved : m.default;
+    const upd = () => sel.title = sel.value.startsWith("claude-") ? "Claude (Anthropic API) used by the LLM steps"
+      : m.ollama_up ? "Ollama model used by the LLM steps" : "Ollama unreachable: scans fall back to rules only";
+    upd(); sel.addEventListener("change", upd);
+  } catch (e) { sel.innerHTML = `<option value="">default model</option>`; }
+  sel.onchange = () => localStorage.setItem("recommenderModel", sel.value);
+}
+
+function campaignUI(el, base, services, getModel = () => "") {
+  const opts = services.map(s => `<option>${esc(s)}</option>`).join("");
+  el.innerHTML = `<section class="svc"><header><b>Automated campaign</b>
+      <span class="meta">the recommender picks the faults, runs them on the agent's test runner, checks the result and re-ranks</span></header>
+    <div class="bar" style="padding:.6rem .8rem 0">
+      <select id="cSvc">${opts}</select>
+      <select id="cStrat"><option value="llm">LLM picks</option><option value="rules">rules pick</option><option value="all">run all (manual baseline)</option></select>
+      <label class="msg">budget <input id="cBudget" type="number" min="1" max="15" value="4" style="width:3.5rem"></label>
+      <label class="msg">rounds <input id="cRounds" type="number" min="1" max="5" value="2" style="width:3rem"></label>
+      <button class="primary" id="cRun">Run campaign</button>
+      <span class="msg" id="cStatus"></span></div>
+    <div id="cOut" style="padding:0 .8rem .6rem"></div>
+    <details style="padding:0 .8rem .6rem"><summary>Campaign log</summary><pre id="cLog">(no campaign yet)</pre></details></section>`;
+  let t = null;
+  const q = s => el.querySelector(s);
+  const yn = v => v === true ? "✓" : v === false ? "✗" : "–";
+  const draw = c => {
+    if (!c) { q("#cOut").innerHTML = `<p class="msg">No campaign yet.</p>`; return; }
+    const sc = c.score, cp = c.canary_pick || {};
+    q("#cOut").innerHTML = `<p class="msg">${esc(c.service)} · ${esc(c.strategy)} · model ${esc(c.llm || "none")} · ${esc(c.finished_at)} · ${c.elapsed_s}s
+        (LLM ${c.llm_usage && c.llm_usage.llm_seconds != null ? c.llm_usage.llm_seconds + "s, " : ""}${c.llm_usage ? c.llm_usage.input_tokens + c.llm_usage.output_tokens : 0} tokens) ·
+        ${sc.faults_run} faults run, <b>${sc.caught}</b> caught, <b style="color:var(--bad,#b91c1c)">${sc.gaps.length}</b> gap(s)
+        ${sc.gaps.length ? "(" + esc(sc.gaps.join(", ")) + ")" : ""} · control ${sc.control_clean ? "clean" : "NOT clean"}
+        · predictions: infection point ${sc.hypothesis_infection_point_acc ?? "–"}, detection ${sc.hypothesis_detection_acc ?? "–"}
+        · coverage ${c.coverage.run_after}/${c.coverage.modes} modes</p>
+      <p class="msg">Canary rollback pick: <code>${esc(cp.fault_mode)}</code>. ${esc(cp.why || "")}
+        ${cp.avoid && cp.avoid.length ? " Avoid (not caught): " + esc(cp.avoid.join(", ")) : ""}</p>` +
+      c.rounds.map(r => `<table class="rt" style="table-layout:fixed"><colgroup><col style="width:17%"><col style="width:25%"><col style="width:19%"><col style="width:19%"><col style="width:7%"><col style="width:13%"></colgroup><thead><tr><th>Round ${r.round}</th><th>Why</th><th>Expected</th><th>Actual</th><th>IP / det.</th><th>Verdict</th></tr></thead><tbody>
+        ${r.results.map(j => { const a = j.actual || {}; return `<tr>
+          <td><code>${esc(j.mode)}</code><br><span class="msg">${esc(j.source)}</span></td>
+          <td>${esc(j.why)}</td>
+          <td>${esc(j.expect_infection_point || "?")}<br><span class="msg">${esc(j.expect_caught_by == null ? "?" : (j.expect_caught_by.join(", ") || "not caught"))}</span></td>
+          <td>${esc(a.infection_point || "-")}<br><span class="msg">${esc((a.caught_by || []).join(", ") || "nothing")}</span></td>
+          <td>${yn(j.infection_point_ok)} / ${yn(j.detection_ok)}</td>
+          <td${/GAP|FALSE/.test(j.verdict) ? ' style="color:var(--bad,#b91c1c);font-weight:600"' : ""}>${esc(j.verdict)}</td></tr>`; }).join("")}
+        </tbody></table>`).join("");
+  };
+  const refresh = async () => {
+    clearTimeout(t);
+    if (!el.isConnected) return;
+    try {
+      const s = await (await fetch(base + "campaign")).json();
+      q("#cStatus").textContent = s.running ? "Running…" : s.error ? "Failed: " + s.error : s.finished_at ? "Idle" : "";
+      q("#cLog").textContent = s.log || "(no campaign yet)";
+      q("#cRun").disabled = s.running;
+      draw(s.latest);
+      if (s.running) t = setTimeout(refresh, 2000);
+    } catch (e) { q("#cStatus").textContent = e.message; }
+  };
+  q("#cRun").onclick = async () => {
+    const body = { service: q("#cSvc").value, strategy: q("#cStrat").value,
+                   budget: +q("#cBudget").value || 4, rounds: +q("#cRounds").value || 1,
+                   model: getModel() || undefined };
+    const r = await (await fetch(base + "campaign", { method: "POST", headers: {"Content-Type": "application/json"},
+                                                    body: JSON.stringify(body) })).json();
+    q("#cStatus").textContent = r.status === "busy" ? "A campaign is already running" : r.detail || "Started";
+    t = setTimeout(refresh, 500);
+  };
+  refresh();
+}
+
+async function renderRecPanel() {
+  $("#panel").innerHTML = `
+    <div class="bar">
+      <button class="primary" id="scan">Scan (rules + LLM)</button>
+      <button id="scanRules">Scan (rules only)</button>
+      <label class="msg">model <select id="model" title="Model used by the LLM steps (Ollama or Claude)"><option value="">loading…</option></select></label>
+      <label class="msg"><input type="checkbox" id="hideExisting" checked> hide modes that already exist</label>
+      <span class="msg" id="status"></span>
+    </div>
+    <div id="campaign"></div>
+    <div id="recs"><p class="msg">Loading…</p></div>
+    <details><summary>Scan log</summary><pre id="log">(no scan yet)</pre></details>`;
+  const draw = () => renderRecs($("#recs"), recData, $("#hideExisting").checked);
+  const scan = async llm => {
+    try {
+      const r = await api("api/recommender/scan", { method: "POST", headers: {"Content-Type":"application/json"},
+                                                   body: JSON.stringify({ llm, model: $("#model").value || undefined }) });
+      $("#status").textContent = r.status === "busy" ? "A scan is already running" : "Started";
+    } catch (e) { $("#status").textContent = e.message; }
+    recTimer = setTimeout(refreshRecs, 500);
+  };
+  const refreshRecs = async () => {
+    clearTimeout(recTimer);
+    if (current !== REC) return;
+    try {
+      const s = await api("api/recommender/status");
+      $("#status").textContent = s.running ? `Scanning… ${s.progress || ""}` : s.finished_at ? "Idle" : "";
+      $("#log").textContent = s.log || "(no scan yet)";
+      $("#scan").disabled = $("#scanRules").disabled = s.running;
+      recData = await api("api/recommender/recommendations");
+      draw();
+      if (s.running) recTimer = setTimeout(refreshRecs, 2000);
+    } catch (e) { $("#recs").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  };
+  $("#scan").onclick = () => scan(true);
+  $("#scanRules").onclick = () => scan(false);
+  $("#hideExisting").onchange = draw;
+  modelPicker($("#model"), "api/recommender/");
+  api("api/recommender/services").then(d => campaignUI($("#campaign"), "api/recommender/",
+    Object.keys(d.services).filter(k => d.services[k].agent), () => $("#model").value)).catch(() => {});
+  refreshRecs();
+}
+
+$("#runAll").onclick = async () => {
+  $("#global").textContent = "Starting all agents…";
+  try {
+    const r = await api("api/run-all", { method: "POST" });
+    const msgs = Object.entries(r).map(([k, v]) => `${k}: ${v.status}${v.detail ? " (" + v.detail + ")" : ""}`);
+    $("#global").textContent = msgs.join(" · ");
+    agents.forEach(poll);
+  } catch (e) { $("#global").textContent = e.message; }
+};
+$("#export").onclick = () => { window.location = "api/export"; };
+
+(async () => {
+  agents = await api("api/agents");
+  try { recEnabled = (await api("api/recommender/enabled")).enabled; } catch (_) {}
+  current = agents[0] || null;
+  renderTabs(); renderPanel();
+})();
+</script>
+</body>
+</html>

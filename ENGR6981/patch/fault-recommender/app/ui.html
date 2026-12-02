@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fault Recommender</title>
+<style>
+  :root { --bg:#fff; --fg:#1f2328; --muted:#656d76; --line:#d0d7de; --head:#f6f8fa;
+          --accent:#2563eb; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; --log:#0d1117; --logfg:#e6edf3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --line:#30363d; --head:#161b22;
+            --accent:#4493f8; --ok:#3fb950; --bad:#f85149; --warn:#d29922; --log:#010409; --logfg:#e6edf3; } }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg);
+         margin:0 auto; max-width:1100px; padding:1.5rem 1rem 4rem; }
+  h1 { font-size:1.35rem; margin:0 0 .25rem; }
+  .sub { color:var(--muted); margin:0 0 1.2rem; font-size:.9rem; }
+  .bar { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center; margin-bottom:1rem; }
+  button { padding:.45rem .9rem; border:1px solid var(--line); border-radius:6px; background:var(--head);
+           color:var(--fg); cursor:pointer; font-size:.9rem; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .msg { color:var(--muted); font-size:.88rem; }
+  pre { background:var(--log); color:var(--logfg); padding:.8rem; border-radius:6px; max-height:300px;
+        overflow:auto; font-size:.78rem; white-space:pre-wrap; }
+  details summary { cursor:pointer; color:var(--muted); font-size:.9rem; margin-top:1rem; }
+  /* recommendations (same rules are copied into the dashboard) */
+  .svc { border:1px solid var(--line); border-radius:8px; margin:1rem 0; overflow:hidden; }
+  .svc > header { background:var(--head); padding:.6rem .8rem; display:flex; gap:.6rem; flex-wrap:wrap; align-items:baseline; }
+  .svc > header b { font-size:1rem; }
+  .svc .meta { color:var(--muted); font-size:.82rem; }
+  .svc .summary { padding:.5rem .8rem 0; font-size:.9rem; }
+  .rt { border-collapse:collapse; width:100%; font-size:.86rem; }
+  .rt th, .rt td { border-top:1px solid var(--line); padding:.4rem .6rem; text-align:left; vertical-align:top; }
+  .rt th { font-weight:600; color:var(--muted); font-size:.8rem; }
+  .rt code { font-family:ui-monospace,monospace; font-size:.82rem; }
+  .pill { display:inline-block; padding:0 .45rem; border-radius:999px; font-size:.75rem; border:1px solid var(--line); }
+  .p-high { color:var(--bad); border-color:var(--bad); } .p-medium { color:var(--warn); border-color:var(--warn); }
+  .p-low { color:var(--muted); }
+  .st-exists { opacity:.55; }
+  .rt details summary { margin:0; font-size:.8rem; }
+  .rt dl { display:grid; grid-template-columns:max-content 1fr; gap:.2rem .6rem; margin:.4rem 0; font-size:.82rem; }
+  .rt dt { color:var(--muted); }
+  .rt pre { max-height:200px; }
+  /* fault builder */
+  #builder textarea { width:100%; min-height:320px; font-family:ui-monospace,monospace; font-size:.8rem;
+                      background:var(--log); color:var(--logfg); border:1px solid var(--line); border-radius:6px; padding:.6rem; }
+  #builder input[type=text], #builder select { padding:.35rem; border:1px solid var(--line); border-radius:6px;
+                      background:var(--bg); color:var(--fg); }
+  .steps { display:flex; flex-wrap:wrap; gap:.3rem; align-items:center; font-size:.8rem; }
+  .step { padding:.1rem .5rem; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
+  .step.ok { color:var(--ok); border-color:var(--ok); } .step.run { color:var(--warn); border-color:var(--warn); }
+  .step.bad { color:var(--bad); border-color:var(--bad); }
+  .problems { color:var(--bad); font-size:.85rem; margin:.3rem 0; }
+  button.build { padding:.1rem .5rem; font-size:.78rem; margin-top:.3rem; }
+</style>
+</head>
+<body>
+<h1>Fault Injection Recommender</h1>
+<p class="sub">Finds the services in the cluster and suggests which faults to inject next, and why.</p>
+
+<div class="bar">
+  <button class="primary" id="scan">Scan (rules + LLM)</button>
+  <button id="scanRules">Scan (rules only)</button>
+  <label class="msg">model <select id="model" title="Ollama model used by the LLM steps"><option value="">loading…</option></select></label>
+  <label class="msg"><input type="checkbox" id="hideExisting" checked> hide modes that already exist</label>
+  <span class="msg" id="status"></span>
+</div>
+<div id="campaign"></div>
+<section class="svc" id="builder"><header><b>Fault builder</b>
+  <span class="meta">generate the code for a recommended fault → push it to GitHub → this pod tests it, builds the image, pushes it to ghcr.io and deploys it → test it on the agent</span></header>
+  <div style="padding:.6rem .8rem">
+    <p class="msg" id="bInfo">Loading…</p>
+    <div class="bar">
+      <select id="bSvc" title="agent"></select>
+      <select id="bFault" title="recommended fault (new ones only)"></select>
+      <select id="bProv"><option value="ollama">Ollama</option><option value="anthropic">Claude (Anthropic API)</option></select>
+      <input type="text" id="bModel" size="16" placeholder="model (default)">
+      <button class="primary" id="bGenBtn">Generate code</button>
+      <span class="msg" id="bStatus"></span>
+    </div>
+    <div id="bGen" hidden>
+      <p class="msg" id="bMeta"></p>
+      <div class="problems" id="bProblems"></div>
+      <textarea id="bCode" spellcheck="false"></textarea>
+      <div class="bar" style="margin-top:.5rem" title="where the agent's source lives; remembered per agent in this browser">
+        <label class="msg">repo <input type="text" id="bRepo" size="22" placeholder="owner/name"></label>
+        <label class="msg">branch <input type="text" id="bBranch" size="12"></label>
+        <label class="msg">source path <input type="text" id="bPath" size="34" placeholder="folder with go.mod, e.g. ENGR6981/src/checkoutservice_agent"></label>
+        <button id="bFind" type="button">Find go.mod</button>
+        <span class="msg" id="bFound"></span>
+      </div>
+      <div class="bar">
+        <input type="text" id="bMsg" size="50" placeholder="commit message (optional)">
+        <label class="msg"><input type="checkbox" id="bOver"> replace if the file is already on the branch</label>
+        <button class="primary" id="bPush">Push to GitHub, build &amp; deploy</button>
+        <span class="msg" id="bPushSt"></span>
+      </div>
+    </div>
+    <div id="bPipe"></div>
+  </div>
+</section>
+<div id="recs"><p class="msg">Loading…</p></div>
+<details><summary>Scan log</summary><pre id="log">(no scan yet)</pre></details>
+
+<script>
+const API = "api/";
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+async function api(path, opts) {
+  const r = await fetch(API + path, opts);
+  let body = null;
+  try { body = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error((body && body.detail) || `HTTP ${r.status}`);
+  return body;
+}
+
+// renderRecs is shared with the FaultLab dashboard tab
+function renderRecs(el, data, hideExisting) {
+  const svcs = Object.values(data.services || {});
+  if (!svcs.length) { el.innerHTML = `<p class="msg">No recommendations yet. Run a scan.</p>`; return; }
+  svcs.sort((a, b) => (b.is_agent - a.is_agent) || a.service.localeCompare(b.service));
+  const when = data.generated_at ? new Date(data.generated_at).toLocaleString() : "";
+  el.innerHTML = `<p class="msg">Last scan: ${esc(when)} · namespace <b>${esc(data.namespace)}</b> via ${esc(data.source)}
+      · LLM: ${esc(data.llm || "off")}${data.elapsed_s != null ? ` · ${data.elapsed_s}s (LLM ${data.llm_seconds}s)` : ""}</p>` + svcs.map(s => {
+    const p = s.profile || {};
+    const recs = (s.recommendations || []).filter(r => !hideExisting || r.status !== "exists");
+    const modes = ((p.agent || {}).modes || []);
+    return `<section class="svc">
+      <header><b>${esc(s.service)}</b>
+        <span class="pill">${s.is_agent ? "agent" : "service"}</span>
+        <span class="meta">${p.grpc ? esc(p.grpc.service) + " · " + esc(p.grpc.methods.join(", ")) : ""}</span>
+        <span class="meta">calls: ${esc((p.depends_on || []).join(", ") || "-")} · called by: ${esc((p.called_by || []).join(", ") || "-")}</span>
+        ${modes.length ? `<span class="meta">has: ${esc(modes.join(" "))}</span>` : ""}
+        ${p.agent && p.agent.error ? `<span class="meta" style="color:var(--bad)">agent ${esc(p.agent.url)} unreachable, its modes are unknown: ${esc(p.agent.error)}</span>` : ""}
+        ${s.recommendations.some(r => r.stub && r.status === "new") ? `<a class="meta" href="${API}recommendations/${encodeURIComponent(s.service)}/stubs" target="_blank">code stubs</a>` : ""}
+      </header>
+      ${s.summary ? `<div class="summary">${esc(s.summary)}</div>` : ""}
+      ${s.llm_error ? `<div class="summary msg">LLM skipped: ${esc(s.llm_error)}</div>` : ""}
+      <table class="rt"><thead><tr><th>Priority</th><th>Fault</th><th>Target</th><th>Why</th></tr></thead><tbody>
+      ${recs.map(r => `<tr class="st-${esc(r.status)}">
+        <td><span class="pill p-${esc(r.priority)}">${esc(r.priority)}</span></td>
+        <td><code>${esc(r.id)}</code><br>${esc(r.title)}<br><span class="msg">${esc(r.category)} · ${esc(r.source)}${r.status !== "new" ? " · " + esc(r.status) : ""}</span></td>
+        <td>${esc(r.target)}</td>
+        <td>${esc(r.rationale)}
+          <details><summary>details</summary><dl>
+            <dt>Inject</dt><dd>${esc(r.inject)}</dd>
+            <dt>Symptom</dt><dd>${esc(r.expected_symptom)}</dd>
+            <dt>Detect</dt><dd>${esc(r.detect)}</dd></dl>
+            ${r.stub ? `<pre>${esc(r.stub)}</pre>` : ""}</details>
+          ${window.faultBuilder && s.lang === "go" && s.is_agent && r.status === "new"
+            ? `<button class="build" data-svc="${esc(s.service)}" data-id="${esc(r.id)}">build this fault →</button>` : ""}</td></tr>`).join("")
+        || `<tr><td colspan="4" class="msg">Nothing new to suggest.</td></tr>`}
+      </tbody></table></section>`;
+  }).join("");
+}
+
+// ── automated campaign box (same code in the recommender page and the FaultLab dashboard tab) ──
+// base: "api/" on the recommender page, "api/recommender/" in the dashboard
+// ── model picker (same code in the recommender page and the FaultLab dashboard tab) ──
+// fills <select> from GET {base}models; the choice is remembered in the browser and sent with scans and campaigns
+async function modelPicker(sel, base) {
+  const saved = localStorage.getItem("recommenderModel");
+  try {
+    const m = await (await fetch(base + "models")).json();
+    const names = [...new Set([m.default, ...m.models])];
+    sel.innerHTML = names.map(n => `<option value="${esc(n)}">${esc(n)}${n === m.default ? " (default)" : ""}${
+      m.models.length && !m.models.includes(n) && !m.models.includes(n + ":latest") ? " – not pulled" : ""}</option>`).join("");
+    sel.value = names.includes(saved) ? saved : m.default;
+    sel.title = m.ollama_up ? "Ollama model used by the LLM steps" : "Ollama unreachable: scans fall back to rules only";
+  } catch (e) { sel.innerHTML = `<option value="">default model</option>`; }
+  sel.onchange = () => localStorage.setItem("recommenderModel", sel.value);
+}
+
+function campaignUI(el, base, services, getModel = () => "") {
+  const opts = services.map(s => `<option>${esc(s)}</option>`).join("");
+  el.innerHTML = `<section class="svc"><header><b>Automated campaign</b>
+      <span class="meta">the recommender picks the faults, runs them on the agent's test runner, checks the result and re-ranks</span></header>
+    <div class="bar" style="padding:.6rem .8rem 0">
+      <select id="cSvc">${opts}</select>
+      <select id="cStrat"><option value="llm">LLM picks</option><option value="rules">rules pick</option><option value="all">run all (manual baseline)</option></select>
+      <label class="msg">budget <input id="cBudget" type="number" min="1" max="15" value="4" style="width:3.5rem"></label>
+      <label class="msg">rounds <input id="cRounds" type="number" min="1" max="5" value="2" style="width:3rem"></label>
+      <button class="primary" id="cRun">Run campaign</button>
+      <span class="msg" id="cStatus"></span></div>
+    <div id="cOut" style="padding:0 .8rem .6rem"></div>
+    <details style="padding:0 .8rem .6rem"><summary>Campaign log</summary><pre id="cLog">(no campaign yet)</pre></details></section>`;
+  let t = null;
+  const q = s => el.querySelector(s);
+  const yn = v => v === true ? "✓" : v === false ? "✗" : "–";
+  const draw = c => {
+    if (!c) { q("#cOut").innerHTML = `<p class="msg">No campaign yet.</p>`; return; }
+    const sc = c.score, cp = c.canary_pick || {};
+    q("#cOut").innerHTML = `<p class="msg">${esc(c.service)} · ${esc(c.strategy)} · model ${esc(c.llm || "none")} · ${esc(c.finished_at)} · ${c.elapsed_s}s
+        (LLM ${c.llm_usage && c.llm_usage.llm_seconds != null ? c.llm_usage.llm_seconds + "s, " : ""}${c.llm_usage ? c.llm_usage.input_tokens + c.llm_usage.output_tokens : 0} tokens) ·
+        ${sc.faults_run} faults run, <b>${sc.caught}</b> caught, <b style="color:var(--bad,#b91c1c)">${sc.gaps.length}</b> gap(s)
+        ${sc.gaps.length ? "(" + esc(sc.gaps.join(", ")) + ")" : ""} · control ${sc.control_clean ? "clean" : "NOT clean"}
+        · predictions: infection point ${sc.hypothesis_infection_point_acc ?? "–"}, detection ${sc.hypothesis_detection_acc ?? "–"}
+        · coverage ${c.coverage.run_after}/${c.coverage.modes} modes</p>
+      <p class="msg">Canary rollback pick: <code>${esc(cp.fault_mode)}</code>. ${esc(cp.why || "")}
+        ${cp.avoid && cp.avoid.length ? " Avoid (not caught): " + esc(cp.avoid.join(", ")) : ""}</p>` +
+      c.rounds.map(r => `<table class="rt" style="table-layout:fixed"><colgroup><col style="width:17%"><col style="width:25%"><col style="width:19%"><col style="width:19%"><col style="width:7%"><col style="width:13%"></colgroup><thead><tr><th>Round ${r.round}</th><th>Why</th><th>Expected</th><th>Actual</th><th>IP / det.</th><th>Verdict</th></tr></thead><tbody>
+        ${r.results.map(j => { const a = j.actual || {}; return `<tr>
+          <td><code>${esc(j.mode)}</code><br><span class="msg">${esc(j.source)}</span></td>
+          <td>${esc(j.why)}</td>
+          <td>${esc(j.expect_infection_point || "?")}<br><span class="msg">${esc(j.expect_caught_by == null ? "?" : (j.expect_caught_by.join(", ") || "not caught"))}</span></td>
+          <td>${esc(a.infection_point || "-")}<br><span class="msg">${esc((a.caught_by || []).join(", ") || "nothing")}</span></td>
+          <td>${yn(j.infection_point_ok)} / ${yn(j.detection_ok)}</td>
+          <td${/GAP|FALSE/.test(j.verdict) ? ' style="color:var(--bad,#b91c1c);font-weight:600"' : ""}>${esc(j.verdict)}</td></tr>`; }).join("")}
+        </tbody></table>`).join("");
+  };
+  const refresh = async () => {
+    clearTimeout(t);
+    if (!el.isConnected) return;
+    try {
+      const s = await (await fetch(base + "campaign")).json();
+      q("#cStatus").textContent = s.running ? "Running…" : s.error ? "Failed: " + s.error : s.finished_at ? "Idle" : "";
+      q("#cLog").textContent = s.log || "(no campaign yet)";
+      q("#cRun").disabled = s.running;
+      draw(s.latest);
+      if (s.running) t = setTimeout(refresh, 2000);
+    } catch (e) { q("#cStatus").textContent = e.message; }
+  };
+  q("#cRun").onclick = async () => {
+    const body = { service: q("#cSvc").value, strategy: q("#cStrat").value,
+                   budget: +q("#cBudget").value || 4, rounds: +q("#cRounds").value || 1,
+                   model: getModel() || undefined };
+    const r = await (await fetch(base + "campaign", { method: "POST", headers: {"Content-Type": "application/json"},
+                                                    body: JSON.stringify(body) })).json();
+    q("#cStatus").textContent = r.status === "busy" ? "A campaign is already running" : r.detail || "Started";
+    t = setTimeout(refresh, 500);
+  };
+  refresh();
+}
+
+// ── fault builder: recommendation -> code -> GitHub -> build in the pod -> deploy -> test ──
+window.faultBuilder = true;
+const B = { cfg: null, timers: {} };
+const STAGES = ["generated", "committed", "building", "deployed", "live", "tested"];
+function fillFaults() {
+  const s = (data.services || {})[$("#bSvc").value] || {};
+  const recs = (s.recommendations || []).filter(r => r.status === "new");
+  const cur = $("#bFault").value;
+  $("#bFault").innerHTML = recs.map(r => `<option value="${esc(r.id)}">${esc(r.id)} – ${esc(r.title)}</option>`).join("")
+    || `<option value="">no new faults: run a scan</option>`;
+  if (recs.some(r => r.id === cur)) $("#bFault").value = cur;
+}
+function fillServices() {
+  const cur = $("#bSvc").value;
+  const svcs = Object.values(data.services || {}).filter(s => s.is_agent && s.lang === "go").map(s => s.service);
+  $("#bSvc").innerHTML = svcs.map(n => `<option>${esc(n)}</option>`).join("") || `<option value="">no Go agent found</option>`;
+  if (svcs.includes(cur)) $("#bSvc").value = cur;
+  fillFaults();
+}
+async function builderInfo() {
+  B.cfg = await api("builder");
+  const c = B.cfg, repos = Object.entries(c.repos || {});
+  $("#bInfo").innerHTML = (repos.length ? repos.map(([k, r]) => `${esc(k)} → <b>${esc(r.repo)}</b> ${esc(r.path)} on <code>${esc(r.branch || "fault-gen")}</code>`).join("; ")
+      : `<span style="color:var(--bad)">no repo configured (set GIT_REPO)</span>`) +
+    ` · GitHub token: ${c.github_token ? "loaded" : `<span style="color:var(--bad)">missing (github-push Secret)</span>`}` +
+    ` · image <code>${esc(c.image)}</code> → deploy/${esc(c.deployment)}` +
+    (c.go && c.imgbuild ? "" : ` · <span style="color:var(--bad)">this image has no Go toolchain/imgbuild: builds will fail</span>`) +
+    ` · Claude: ${c.providers.anthropic.available ? esc(c.providers.anthropic.default_model) : "no key (anthropic-api Secret)"}`;
+  $("#bProv").querySelector('[value=anthropic]').disabled = !c.providers.anthropic.available;
+  drawPipe(c.pipeline || []);
+  (c.pipeline || []).forEach(e => watch(e.mode, e.stage));
+}
+function stepHTML(e) {
+  const log = (e.build && e.build.log) || "";
+  const bi = e.stage === "building" ? (/\[4\/5\]/.test(log) ? 3 : /\[3\/5\]/.test(log) ? 2 : /\[2\/5\]/.test(log) ? 1 : 0) : -1;
+  const done = ["deployed", "live", "tested"].includes(e.stage);
+  const failed = e.stage === "build_failed";
+  const sub = ["source", "go test", "go build", "push image", "deploy"].map((n, k) => {
+    let c = done ? "ok" : bi > k ? "ok" : bi === k ? "run" : "";
+    if (failed) c = ((e.build && e.build.log) || "").includes(`[${k + 1}/5]`) &&
+      !((e.build && e.build.log) || "").includes(`[${k + 2}/5]`) ? "bad" : ((e.build && e.build.log) || "").includes(`[${k + 2}/5]`) ? "ok" : "";
+    return `<span class="step ${c}">${n}</span>`; }).join("");
+  const img = e.build && e.build.image;
+  return `<div class="steps">
+    <span class="step ok">code</span>→
+    ${e.commit ? `<a class="step ok" href="${esc(e.commit.url)}" target="_blank">commit ${esc(e.commit.sha.slice(0, 7))}</a>` : `<span class="step">commit</span>`}→
+    ${sub}→
+    <span class="step ${["live", "tested"].includes(e.stage) ? "ok" : e.stage === "deployed" ? "run" : ""}">live on agent</span>→
+    <span class="step ${e.test && e.test.verdict ? (/GAP|no evidence/.test(e.test.verdict) ? "bad" : "ok") : e.test && e.test.running ? "run" : ""}">${
+      e.test ? esc(e.test.running ? "testing…" : e.test.error ? "test failed" : e.test.verdict) : "test"}</span></div>
+    ${img ? `<div class="msg">image <code>${esc(img.refs[0])}</code> · ${esc(img.digest.slice(0, 19))}${e.build.build_seconds != null ? " · " + e.build.build_seconds + "s" : ""}</div>` : ""}
+    ${e.build && e.build.error ? `<div class="problems">${esc(e.build.error)}</div>` : ""}`;
+}
+function drawPipe(list) {
+  if (!list.length) { $("#bPipe").innerHTML = ""; return; }
+  $("#bPipe").innerHTML = `<table class="rt"><thead><tr><th>Fault</th><th>Pipeline</th><th></th></tr></thead><tbody>${list.map(e => `
+    <tr id="p-${esc(e.mode)}"><td><code>${esc(e.mode)}</code><br><span class="msg">${esc(e.service)}</span></td>
+    <td>${stepHTML(e)}${e.error ? `<div class="problems">${esc(e.error)}</div>` : ""}
+      ${e.build && e.build.log ? `<details ${e.stage === "building" || e.stage === "build_failed" ? "open" : ""}><summary>build log</summary><pre>${esc(e.build.log)}</pre></details>` : ""}
+      ${e.test && (e.test.log || e.test.error) ? `<details><summary>test log</summary><pre>${esc(e.test.error || "")}\n${esc(e.test.log || "")}</pre></details>` : ""}</td>
+    <td><button data-test="${esc(e.mode)}" ${["live", "tested"].includes(e.stage) && !(e.test && e.test.running) ? "" : "disabled"}>Test this fault</button>
+      ${e.commit && e.stage !== "building" ? `<br><button data-build="${esc(e.mode)}" style="margin-top:.3rem">${e.stage === "build_failed" ? "Retry build" : "Rebuild &amp; deploy"}</button>` : ""}</td></tr>`).join("")}</tbody></table>`;
+}
+async function poll(mode) {
+  try {
+    const e = await api("pipeline/" + encodeURIComponent(mode));
+    const list = (B.cfg.pipeline || []).filter(x => x.mode !== mode);
+    B.cfg.pipeline = [e, ...list];
+    drawPipe(B.cfg.pipeline);
+    watch(mode, e.stage, e.test && e.test.running);
+  } catch (err) { $("#bStatus").textContent = err.message; }
+}
+function watch(mode, stage, testing) {
+  clearTimeout(B.timers[mode]);
+  if (["building", "deployed"].includes(stage) || testing) B.timers[mode] = setTimeout(() => poll(mode), 5000);
+}
+async function loadSource() {
+  const svc = $("#bSvc").value;
+  if (!svc) return;
+  let d = {};
+  try { d = await api("source/" + encodeURIComponent(svc)); } catch (_) {}
+  const saved = JSON.parse(localStorage.getItem("faultSrc:" + svc) || "{}");
+  $("#bRepo").value = saved.repo ?? d.repo ?? "";
+  $("#bBranch").value = saved.branch ?? d.branch ?? "fault-gen";
+  $("#bPath").value = saved.path ?? d.path ?? "";
+  $("#bFound").textContent = "";
+}
+$("#bSvc").onchange = () => { fillFaults(); loadSource(); };
+$("#bFind").onclick = async () => {
+  $("#bFound").textContent = "Looking…";
+  try {
+    const r = await api("locate", { method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ service: $("#bSvc").value, repo: $("#bRepo").value, branch: $("#bBranch").value }) });
+    $("#bFound").innerHTML = r.candidates.length ? "use: " + r.candidates.slice(0, 6).map(c =>
+      `<a href="#" data-path="${esc(c.path)}">${esc(c.path || "(repo root)")}</a>${c.plugin ? " ★" : c.agent ? " (agent, no v8 hook)" : ""}`).join(" · ")
+      : "no go.mod in this repo";
+  } catch (e) { $("#bFound").textContent = e.message; }
+};
+$("#bFound").onclick = ev => { if (ev.target.dataset.path !== undefined) { ev.preventDefault(); $("#bPath").value = ev.target.dataset.path; } };
+$("#bGenBtn").onclick = async () => {
+  const b = $("#bGenBtn"); b.disabled = true; $("#bStatus").textContent = "Asking the model… (Ollama on CPU can take minutes)";
+  try {
+    const g = await api("generate", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({
+      service: $("#bSvc").value, fault: $("#bFault").value, provider: $("#bProv").value, model: $("#bModel").value || undefined }) });
+    B.gen = { ...g, service: $("#bSvc").value }; $("#bGen").hidden = false; loadSource(); $("#bCode").value = g.code;
+    $("#bMeta").innerHTML = `<code>${esc(g.path)}</code> · ${esc(g.usage.provider)} ${esc(g.usage.model)} · ${g.usage.input_tokens + g.usage.output_tokens} tokens · ${g.usage.duration_s}s · edit it here before pushing if you like`;
+    showProblems(g.problems); $("#bStatus").textContent = "";
+    builderInfo();
+  } catch (e) { $("#bStatus").textContent = e.message; }
+  b.disabled = false;
+};
+function showProblems(p) {
+  $("#bProblems").innerHTML = p.length ? "Fix before pushing: " + p.map(esc).join("; ") : `<span style="color:var(--ok)">Checks passed. The build compiles and tests it before pushing.</span>`;
+  $("#bPush").disabled = p.length > 0;
+}
+let vt = null;
+$("#bCode").oninput = () => { clearTimeout(vt); vt = setTimeout(async () => {
+  const r = await api("validate", { method: "POST", headers: {"Content-Type": "application/json"},
+                                    body: JSON.stringify({ mode: B.gen.mode, code: $("#bCode").value }) });
+  showProblems(r.problems); }, 400); };
+$("#bPush").onclick = async () => {
+  const b = $("#bPush"); b.disabled = true; $("#bPushSt").textContent = "Committing…";
+  try {
+    const e = await api("publish", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({
+      service: B.gen.service, mode: B.gen.mode, code: $("#bCode").value,
+      repo: $("#bRepo").value, branch: $("#bBranch").value, path: $("#bPath").value,
+      message: $("#bMsg").value || undefined, overwrite: $("#bOver").checked }) });
+    localStorage.setItem("faultSrc:" + B.gen.service, JSON.stringify({ repo: $("#bRepo").value, branch: $("#bBranch").value, path: $("#bPath").value }));
+    $("#bPushSt").innerHTML = `Committed <a href="${esc(e.commit.url)}" target="_blank">${esc(e.commit.sha.slice(0, 7))}</a> to ${esc(e.commit.branch)}. Building in the pod… (go test + build take a few minutes)`;
+    await builderInfo(); watch(e.mode, e.stage);
+  } catch (err) { $("#bPushSt").textContent = err.message; }
+  b.disabled = false;
+};
+document.addEventListener("click", async ev => {
+  const t = ev.target;
+  if (t.dataset && t.dataset.test) {
+    t.disabled = true;
+    try { await api("pipeline/" + encodeURIComponent(t.dataset.test) + "/test", { method: "POST" }); poll(t.dataset.test); }
+    catch (e) { $("#bStatus").textContent = e.message; }
+  }
+  if (t.dataset && t.dataset.build) {
+    t.disabled = true;
+    try { const r = await api("pipeline/" + encodeURIComponent(t.dataset.build) + "/build", { method: "POST" });
+          if (r.status === "busy") $("#bStatus").textContent = "Another build is running (" + r.busy_with + ")";
+          poll(t.dataset.build); }
+    catch (e) { $("#bStatus").textContent = e.message; }
+  }
+  if (t.classList && t.classList.contains("build")) {
+    $("#bSvc").value = t.dataset.svc; fillFaults(); $("#bFault").value = t.dataset.id;
+    $("#builder").scrollIntoView({ behavior: "smooth" });
+  }
+});
+
+let data = {};
+const draw = () => { renderRecs($("#recs"), data, $("#hideExisting").checked); fillServices(); };
+
+async function refresh() {
+  const s = await api("status");
+  $("#status").textContent = s.running ? `Scanning… ${s.progress || ""}` : s.finished_at ? "Idle" : "";
+  $("#log").textContent = s.log || "(no scan yet)";
+  $("#scan").disabled = $("#scanRules").disabled = s.running;
+  data = await api("recommendations");
+  draw();
+  if (s.running) setTimeout(refresh, 2000);
+}
+
+async function scan(llm) {
+  const r = await api("scan", { method: "POST", headers: {"Content-Type": "application/json"},
+                                body: JSON.stringify({ llm, model: $("#model").value || undefined }) });
+  $("#status").textContent = r.status === "busy" ? "A scan is already running" : "Started";
+  setTimeout(refresh, 500);
+}
+
+$("#scan").onclick = () => scan(true);
+$("#scanRules").onclick = () => scan(false);
+$("#hideExisting").onchange = draw;
+modelPicker($("#model"), API);
+api("services").then(d => campaignUI($("#campaign"), API,
+  Object.keys(d.services).filter(k => d.services[k].agent), () => $("#model").value)).catch(() => {});
+refresh().catch(e => { $("#recs").innerHTML = `<p class="msg">${esc(e.message)}</p>`; });
+builderInfo().catch(e => { $("#bInfo").textContent = e.message; });
+</script>
+</body>
+</html>

@@ -1,0 +1,200 @@
+# Fault Injection Recommender: read-only access to the namespace, plus the same AGENTS map as the dashboard.
+# Campaigns only call the agents' own /ui/run test runner over HTTP.
+# The fault builder (v3) builds the checkout agent inside this pod and may update ONE Deployment
+# (checkoutservice-agent), see the fault-recommender-deploy Role below.
+# Apply in the namespace where Online Boutique runs:
+#   kubectl apply -f k8s-fault-recommender.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fault-recommender
+---
+# Read-only: list Services, Deployments and Pods so it can map the call graph. No write verbs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fault-recommender-read
+rules:
+- apiGroups: [""]
+  resources: ["services", "pods"]
+  verbs: ["get", "list"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fault-recommender-read
+subjects:
+- kind: ServiceAccount
+  name: fault-recommender
+roleRef:
+  kind: Role
+  name: fault-recommender-read
+  apiGroup: rbac.authorization.k8s.io
+---
+# Fault builder: after building and pushing a new agent image, set it on this one Deployment.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fault-recommender-deploy
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  resourceNames: ["checkoutservice-agent"]
+  verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fault-recommender-deploy
+subjects:
+- kind: ServiceAccount
+  name: fault-recommender
+roleRef:
+  kind: Role
+  name: fault-recommender-deploy
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fault-recommender
+  labels:
+    app: fault-recommender
+spec:
+  selector:
+    matchLabels:
+      app: fault-recommender
+  template:
+    metadata:
+      labels:
+        app: fault-recommender
+    spec:
+      serviceAccountName: fault-recommender
+      securityContext:
+        fsGroup: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+      - name: fault-recommender
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+        image: ghcr.io/pauriccarr/engr-fault-recommender:latest
+        imagePullPolicy: Always
+        ports:
+        - name: http
+          containerPort: 8080
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: AGENTS
+          valueFrom:
+            configMapKeyRef:
+              name: faultlab-dashboard
+              key: AGENTS
+              optional: true          # pod still starts if the dashboard ConfigMap isn't there yet
+        - name: OLLAMA_SERVICE_URL        # Ollama runs in the shop's namespace on the new cluster
+          value: "http://ollama:11434"
+        - name: OLLAMA_MODEL
+          value: "llama3.2:1b"   # the model pulled in Ollama (kubectl exec deploy/ollama -- ollama list)
+        - name: AGENT_RUN_TIMEOUT         # seconds a campaign waits for one agent run (live runner: minutes per mode)
+          value: "3600"
+        - name: SCAN_ON_START
+          value: "true"
+        - name: SCAN_INTERVAL      # seconds; 0 = only when you press Scan
+          value: "0"
+        - name: RESULTS_DIR
+          value: /results
+        # --- fault builder: generate fault code, commit it, CI tests/builds/deploys it ---
+        # Commits go through the GitHub REST API from memory: no clone, no writable FS needed.
+        - name: GITHUB_TOKEN              # same Secret as before: kubectl create secret generic github-push --from-literal=token=...
+          valueFrom:
+            secretKeyRef:
+              name: github-push
+              key: token
+              optional: true
+        - name: GIT_REPO                  # the repo the agents' source lives in
+          value: "pauriccarr/ENGR6981"
+        - name: GIT_AGENT_PATH            # checkout agent folder in that repo (must match AGENT_DIR in the workflow)
+          value: "src/checkoutservice_agent"
+        - name: GIT_BRANCH                # generated faults collect here; open a PR to main when happy
+          value: "fault-gen"
+        # build in this pod: go test + go build + image push + set image, no Docker, no CI
+        - name: AGENT_IMAGE               # pushed as :<commit sha> and :fault-gen (the token needs write:packages)
+          value: "ghcr.io/pauriccarr/engr-checkout-agent"
+        - name: REGISTRY_USER
+          value: "pauriccarr"
+        - name: AGENT_DEPLOYMENT          # must match resourceNames in the fault-recommender-deploy Role
+          value: "checkoutservice-agent"
+        - name: AGENT_CONTAINER
+          value: "server"
+        - name: BUILD_DIR                 # the only writable place: sources, Go build cache, the binary
+          value: /build
+        - name: ANTHROPIC_API_KEY         # optional: enables the Claude models in the dropdown (scans, campaigns) and in the builder
+          valueFrom:
+            secretKeyRef:
+              name: anthropic-api
+              key: api_key
+              optional: true
+        - name: ANTHROPIC_MODEL           # default Claude model (fault builder; first in the dropdown's Claude group)
+          value: "claude-opus-5-5"
+        - name: ANTHROPIC_MODELS          # Claude models offered in the model dropdown
+          value: "claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5"
+        - name: ANTHROPIC_EFFORT          # low | medium | high: thinking depth for Claude calls
+          value: "medium"
+        volumeMounts:
+        - name: results
+          mountPath: /results
+        - name: build
+          mountPath: /build
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 3
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 10
+        resources:              # go build / go test need far more than the scan did
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            cpu: "2"
+            memory: 2Gi
+      volumes:
+      - name: results
+        emptyDir: {}
+      # Build scratch (about 500 MB with the Go cache). Disk-backed so it doesn't count
+      # against the memory limit; use "medium: Memory" instead to keep it all in RAM
+      # (then raise the memory limit to about 3Gi).
+      - name: build
+        emptyDir:
+          sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fault-recommender
+  labels:
+    app: fault-recommender
+spec:
+  type: ClusterIP
+  selector:
+    app: fault-recommender
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
